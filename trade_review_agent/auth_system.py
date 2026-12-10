@@ -486,6 +486,13 @@ def init_auth_db(db_path: Path) -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS password_reset_challenges (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id),
+                email TEXT NOT NULL, code_hash TEXT NOT NULL, ip TEXT NOT NULL,
+                created_at TEXT NOT NULL, expires_at TEXT NOT NULL, failures INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_reset_ip_time ON password_reset_challenges(ip, created_at);
+
             CREATE TABLE IF NOT EXISTS agreement_acceptances (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -807,6 +814,67 @@ def send_email_code(db_path: Path, *, email: str, purpose: str = "register", ip:
             "provider": provider_result["provider"],
         }
         return payload
+
+
+def _recovery_user(conn, email):
+    return conn.execute(
+        "SELECT id,username FROM users WHERE email=? AND email_verified=1 AND status='active' AND role='user'",
+        (email,),
+    ).fetchone()
+
+
+def send_password_reset_code(db_path: Path, *, email: str, ip: str = "") -> dict:
+    email = normalize_email(email)
+    response = {"ok": True, "resend_after": EMAIL_RESEND_SECONDS}
+    now = datetime.now(CN_TZ)
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = _recovery_user(conn, email)
+        if not user or _is_email_suppressed(conn, email):
+            return response
+        recent = conn.execute("SELECT created_at FROM password_reset_challenges WHERE user_id=?", (user["id"],)).fetchone()
+        if recent and recent["created_at"] > (now - timedelta(seconds=EMAIL_RESEND_SECONDS)).isoformat():
+            return response
+        if conn.execute("SELECT count(*) FROM password_reset_challenges WHERE ip=? AND created_at>?",
+                        (ip, (now - timedelta(minutes=10)).isoformat())).fetchone()[0] >= 10:
+            return response
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        digest = _hash_email_code(email, code)
+        conn.execute("INSERT OR REPLACE INTO password_reset_challenges VALUES (?,?,?,?,?,?,0)",
+                     (user["id"], email, digest, ip, now.isoformat(), (now + timedelta(minutes=EMAIL_CODE_TTL_MINUTES)).isoformat()))
+    try:
+        _send_email_message(email, subject="盈航重置密码验证码",
+                            text=f"你正在重置盈航账号密码。验证码：{code}，{EMAIL_CODE_TTL_MINUTES} 分钟内有效。若非本人操作，请忽略，不要转发。",
+                            html=_light_email_document(f"<h1>重置密码</h1><p>验证码：<b>{code}</b></p><p>{EMAIL_CODE_TTL_MINUTES} 分钟内有效。若非本人操作，请忽略，不要转发。</p>"))
+    except Exception:
+        with _connect(db_path) as conn:
+            conn.execute("DELETE FROM password_reset_challenges WHERE user_id=? AND created_at=?", (user["id"], now.isoformat()))
+        # Do not reveal which addresses are registered through delivery errors.
+        import logging
+        logging.getLogger(__name__).warning("Password recovery email delivery failed")
+    return response
+
+
+def reset_user_password(db_path: Path, *, email: str, code: str, password: str) -> dict:
+    email = normalize_email(email)
+    _validate_password(password)
+    with _connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user = _recovery_user(conn, email)
+        row = user and conn.execute("SELECT * FROM password_reset_challenges WHERE user_id=? AND email=?",
+                                    (user["id"], email)).fetchone()
+        if row and row["expires_at"] > _now() and row["failures"] < 5:
+            if re.fullmatch(r"[0-9]{6}", code) and hmac.compare_digest(row["code_hash"], _hash_email_code(email, code)):
+                salt, digest = _hash_password(password)
+                conn.execute("UPDATE users SET password_salt=?,password_hash=? WHERE id=?", (salt, digest, user["id"]))
+                conn.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
+                for account in (user["username"], email):
+                    if account:
+                        _clear_login_failures(conn, _login_throttle_key("user", account))
+                conn.execute("DELETE FROM password_reset_challenges WHERE user_id=?", (user["id"],))
+                return {"ok": True}
+            conn.execute("UPDATE password_reset_challenges SET failures=failures+1 WHERE user_id=?", (user["id"],))
+    raise AuthError("验证码无效或已过期，请重新获取", 400)
 
 
 def send_email_binding_code(
@@ -3878,6 +3946,17 @@ def create_daily_top5_close_email_campaign(
             ).lastrowid
         )
         return _daily_top5_close_email_campaign_payload(conn, campaign_id)
+
+
+def get_top5_close_result(db_path: Path, trade_date: str) -> dict | None:
+    """Read the frozen market result, never recipient or campaign metadata."""
+    with _connect(db_path) as conn:
+        row = conn.execute("SELECT close_report_json FROM daily_top5_close_email_campaigns "
+                           "WHERE trade_date=? AND calculation_status='ready'", (trade_date,)).fetchone()
+    result = _load_daily_top5_close_report_json(row[0]) if row else {}
+    if result.get("trade_date") != trade_date or len(result.get("top5_close_performance") or []) != 5:
+        return None
+    return {key: result.get(key) for key in ("trade_date", "quote_time", "top5_close_performance")}
 
 
 def retry_daily_top5_close_email_campaign(

@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import { apiFetch, storeAuth, type AuthResult } from "@/lib/auth-client";
 
-type Mode = "password-login" | "password-register";
+type Mode = "password-login" | "password-register" | "password-reset";
 
 type AgreementSection = {
   id: string;
@@ -75,6 +75,10 @@ function AuthContent() {
   const agreementBodyRef = useRef<HTMLDivElement>(null);
 
   const isRegister = mode === "password-register";
+  const isReset = mode === "password-reset";
+  function switchMode(next: Mode) {
+    setMode(next); setMessage(""); setPassword(""); setEmailCode("");
+  }
   const title = titleForMode(mode);
   const actionLabel = actionForMode(mode);
   const helper = useMemo(() => helperForMode(mode), [mode]);
@@ -131,12 +135,12 @@ function AuthContent() {
     setSendingEmail(true);
     setMessage("");
     try {
-      const result = await apiFetch<{ resend_after?: number }>("/api/auth/send-email-code", {
+      const result = await apiFetch<{ resend_after?: number }>(isReset ? "/api/auth/password-reset/code" : "/api/auth/send-email-code", {
         method: "POST",
         body: JSON.stringify({ email, purpose: "register" }),
       });
       startCountdown(result.resend_after || 60, setEmailCountdown);
-      setMessage("邮箱验证码已发送，请查看收件箱。");
+      setMessage(isReset ? "如果这是已验证的账号邮箱，请查收验证码，也可以检查垃圾邮件。" : "邮箱验证码已发送，请查看收件箱。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "邮箱验证码发送失败");
     } finally {
@@ -154,6 +158,11 @@ function AuthContent() {
     setMessage("");
     try {
       let result: AuthResult;
+      if (isReset) {
+        await apiFetch("/api/auth/password-reset", {method: "POST", body: JSON.stringify({email, email_code: emailCode, password})});
+        switchMode("password-login"); setAccount(email); setMessage("密码已重置，请用新密码登录。");
+        return;
+      }
       if (mode === "password-register") {
         result = await apiFetch<AuthResult>("/api/auth/password-register", {
           method: "POST",
@@ -224,10 +233,10 @@ function AuthContent() {
             <span>{isRegister ? "使用邮箱完成注册，已有账号可直接登录。" : "查看你的报告、预案和剩余使用次数。"}</span>
           </div>
           <div className="account-mode-switch">
-            <button className={mode === "password-login" ? "active" : ""} type="button" onClick={() => setMode("password-login")}>
+            <button className={mode === "password-login" ? "active" : ""} type="button" onClick={() => switchMode("password-login")}>
               密码登录
             </button>
-            <button className={isRegister ? "active" : ""} type="button" onClick={() => setMode("password-register")}>
+            <button className={isRegister ? "active" : ""} type="button" onClick={() => switchMode("password-register")}>
               邮箱注册
             </button>
           </div>
@@ -244,18 +253,19 @@ function AuthContent() {
                   </i>
                 </label>
                 <PasswordField value={password} onChange={setPassword} placeholder="请输入密码" />
+                <button type="button" onClick={() => { if (account.includes("@")) setEmail(account); switchMode("password-reset"); }}>忘记密码？</button>
               </>
             )}
 
-            {mode === "password-register" && (
+            {(isRegister || isReset) && (
               <>
-                <label>
+                {isRegister && <label>
                   <span>账号名</span>
                   <i>
                     <UserRound />
                     <input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="例如 yinghang_user" />
                   </i>
-                </label>
+                </label>}
                 <label>
                   <span>注册邮箱</span>
                   <i>
@@ -274,7 +284,7 @@ function AuthContent() {
                 <small className="account-email-delivery-hint">
                   QQ 邮箱验证码可能被归入垃圾邮件，如未收到请检查垃圾箱。
                 </small>
-                <PasswordField value={password} onChange={setPassword} placeholder="至少 8 位密码" />
+                <PasswordField value={password} onChange={setPassword} placeholder={isReset ? "设置新密码（至少 8 位）" : "至少 8 位密码"} />
               </>
             )}
 
@@ -440,16 +450,19 @@ function PasswordField({ value, onChange, placeholder }: { value: string; onChan
 }
 
 function titleForMode(mode: Mode) {
+  if (mode === "password-reset") return "找回密码";
   if (mode === "password-login") return "账号或邮箱登录";
   return "账号密码注册";
 }
 
 function actionForMode(mode: Mode) {
+  if (mode === "password-reset") return "重置密码";
   if (mode === "password-login") return "密码登录";
   return "账号注册并领取 5 次免费机会";
 }
 
 function helperForMode(mode: Mode) {
+  if (mode === "password-reset") return "用账号已验证的邮箱接收验证码，再设置新密码。无法访问该邮箱请联系管理员。";
   if (mode === "password-login") return "可以使用账号名或注册邮箱登录。";
   return "填写账号名、注册邮箱和密码；邮箱验证码通过后即可创建账号。";
 }

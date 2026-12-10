@@ -81,6 +81,9 @@ from trade_review_agent.auth_system import (
     public_membership_catalog,
     publish_update_notice,
     register_password_user,
+    reset_user_password,
+    send_password_reset_code,
+    get_top5_close_result,
     require_admin,
     require_user,
     reject_credit_order,
@@ -498,6 +501,15 @@ class TradeReviewHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/auth/send-email-code":
                 self._auth_send_email_code()
+                return
+            if path in {"/api/auth/password-reset/code", "/api/auth/password-reset"}:
+                payload = self._read_json_body()
+                email = str(payload.get("email") or "")
+                if path.endswith("/code"):
+                    self._json(send_password_reset_code(AUTH_DB, email=email, ip=self._client_ip()))
+                else:
+                    self._json(reset_user_password(AUTH_DB, email=email, code=str(payload.get("email_code") or ""),
+                                                   password=str(payload.get("password") or "")))
                 return
             if path == "/api/auth/email-binding/code":
                 self._auth_email_binding_code()
@@ -1096,6 +1108,7 @@ class TradeReviewHandler(BaseHTTPRequestHandler):
                     "count": len(reports),
                     "total": total,
                     "billing_status": "free_history",
+                    "close_result": get_top5_close_result(AUTH_DB, billing_trade_date),
                     "billing_cost": 0,
                     "billing_trade_date": billing_trade_date,
                     "user": user,
@@ -1113,6 +1126,7 @@ class TradeReviewHandler(BaseHTTPRequestHandler):
                 "count": len(reports),
                 "total": total,
                 "billing_status": "charged" if already_paid else "pending_view",
+                "close_result": get_top5_close_result(AUTH_DB, billing_trade_date) if already_paid else None,
                 "billing_cost": 0 if already_paid else 2,
                 "billing_trade_date": billing_trade_date,
                 "user": user,

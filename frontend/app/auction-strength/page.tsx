@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Top5Overview, type CloseResult } from "./overview";
+import "./reading.css";
 import { useRouter } from "next/navigation";
 import type { ReactNode } from "react";
 import { BarChart3, CalendarDays, Flame, GitBranch, Loader2, LockKeyhole, RefreshCcw, ShieldAlert, Sparkles, Trophy } from "lucide-react";
@@ -80,6 +82,7 @@ type AuctionReport = {
 };
 
 type AuctionPayload = {
+  close_result?: CloseResult | null;
   latest?: AuctionReport | null;
   reports?: AuctionReport[];
   count?: number;
@@ -143,8 +146,7 @@ type AuctionAnchor = {
 };
 
 function todayIsoDate() {
-  const today = new Date();
-  return `${today.getFullYear()}-${`${today.getMonth() + 1}`.padStart(2, "0")}-${`${today.getDate()}`.padStart(2, "0")}`;
+  return new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit"}).format(new Date());
 }
 
 function isValidIsoDate(value: string) {
@@ -206,6 +208,10 @@ export default function AuctionStrengthPage() {
   const [selectedId, setSelectedId] = useState("");
   const [selectedDate, setSelectedDate] = useState(todayIsoDate());
   const [dateQueryReady, setDateQueryReady] = useState(false);
+  const [light, setLight] = useState(false);
+  const [close, setClose] = useState<CloseResult|null>(null);
+  const activeDay = useRef(selectedDate);
+  useEffect(() => { setLight(localStorage.getItem("top5-reading-style")==="light"); }, []);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState("");
   const [loadError, setLoadError] = useState("");
@@ -245,6 +251,9 @@ export default function AuctionStrengthPage() {
 
   function handleDateChange(value: string) {
     const nextDate = isValidIsoDate(value) ? value : todayIsoDate();
+    if (nextDate === selectedDate) return;
+    activeDay.current = nextDate;
+    setClose(null);
     setSelectedDate(nextDate);
     router.replace(`/auction-strength?date=${nextDate}`, { scroll: false });
     setLatest(null);
@@ -289,6 +298,7 @@ export default function AuctionStrengthPage() {
   }
 
   const loadReports = useCallback(async (silent = false) => {
+    if (activeDay.current !== selectedDate) return;
     if (!silent) setLoading(true);
     try {
       const token = getAuthToken();
@@ -299,6 +309,8 @@ export default function AuctionStrengthPage() {
       const params = new URLSearchParams({ limit: "20" });
       if (selectedDate) params.set("date", selectedDate);
       const payload = await apiFetch<AuctionPayload>(`/api/auction-strength?${params.toString()}`);
+      if (activeDay.current !== selectedDate) return;
+      setClose(payload.close_result ?? null);
       setLoadError("");
       const nextReports = payload.reports || [];
       const nextLatest = payload.latest || nextReports[0] || null;
@@ -320,6 +332,7 @@ export default function AuctionStrengthPage() {
         return;
       }
       const errorMessage = error instanceof Error ? error.message : "读取每日 TOP5 数据失败";
+      if (activeDay.current !== selectedDate) return;
       setLoadError(errorMessage);
       setMessage(errorMessage);
     } finally {
@@ -331,6 +344,7 @@ export default function AuctionStrengthPage() {
     const params = new URLSearchParams(window.location.search);
     const queryDate = params.get("date");
     const nextDate = queryDate && isValidIsoDate(queryDate) ? queryDate : todayIsoDate();
+    activeDay.current = nextDate;
     setSelectedDate(nextDate);
     setDateQueryReady(true);
     if (queryDate && queryDate !== nextDate) {
@@ -350,7 +364,7 @@ export default function AuctionStrengthPage() {
   }, [dateQueryReady, isToday, loadReports]);
 
   return (
-    <main className="review-workbench-page auction-page">
+    <main className="review-workbench-page auction-page" data-reading={light ? "light":"dark"}>
       <MainSidebar
         activeKey="auction-strength"
         note="每天 9:25 集合竞价结束后，选出 5 只强势股，并提示需要回避的方向。"
@@ -367,6 +381,7 @@ export default function AuctionStrengthPage() {
               <CalendarDays className="h-4 w-4" />
               <input type="date" value={selectedDate} onChange={(event) => handleDateChange(event.target.value)} />
             </label>
+            <button type="button" aria-pressed={light} onClick={()=>{setLight(!light); localStorage.setItem("top5-reading-style",light?"dark":"light");}}>{light?"深色版":"浅色版"}</button>
             <button type="button" onClick={() => loadReports()} disabled={loading}>
                 {loading ? <Loader2 className="spin-icon" /> : <RefreshCcw className="h-4 w-4" />}
                 <span>刷新数据</span>
@@ -375,6 +390,7 @@ export default function AuctionStrengthPage() {
         </header>
 
         <FinancialDisclaimer compact={hasAccess} />
+        {hasAccess && !loadError && selectedReport?.trade_date === selectedDate && <Top5Overview day={selectedDate} strong={selectedReport.top5_strong_stocks} avoid={selectedReport.top5_avoid_stocks} close={close} />}
 
         <MobileTaskHeader
           eyebrow={<><Flame className="h-4 w-4" />{selectedDate || "等待数据"}</>}
@@ -453,7 +469,7 @@ export default function AuctionStrengthPage() {
                 <PanelHead icon={<Trophy className="h-5 w-5" />} title="Top5 强势标的" text="最终进入 9:30 前优先观察的主板个股。" />
                 <div className="auction-stock-list">
                   {selectedReport?.top5_strong_stocks.length ? selectedReport.top5_strong_stocks.map((stock) => (
-                    <article className="auction-stock-card" key={`${stock.rank}-${stock.code}`}>
+                    <article className="auction-stock-card" id={"strong-"+stock.code} key={`${stock.rank}-${stock.code}`}>
                       <div className="auction-stock-rank">{stock.rank}</div>
                       <div>
                         <header>

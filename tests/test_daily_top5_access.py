@@ -198,6 +198,49 @@ class DailyTop5AccessTest(unittest.TestCase):
         self.assertEqual(third["billing_status"], "charged")
         self.assertEqual(self._balance_and_usage(), (18, [(2, "charged", today)]))
 
+    def test_ready_close_is_visible_after_ack_only(self) -> None:
+        day = datetime.now(simple_api.CN_TZ).date().isoformat()
+        self._write_report(day, "original")
+        snapshot = {"trade_date":day, "quote_time":day+" 15:12:00",
+                    "top5_close_performance":[{"code":str(i)} for i in range(5)]}
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("INSERT INTO daily_top5_close_email_campaigns(trade_date,report_id,report_json,close_report_json,calculation_status,created_at) VALUES (?,'original','{}',?,'ready',?)",
+                         (day,json.dumps(snapshot),day))
+        path = f"/api/auction-strength?date={day}"
+        self.assertIsNone(self._request(path)[1]["close_result"])
+        self.assertEqual(self._request("/api/auction-strength/ack",method="POST",payload={"trade_date":day})[0],200)
+        self.assertEqual(self._request(path)[1]["close_result"],snapshot)
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE daily_top5_close_email_campaigns SET calculation_status='pending'")
+        self.assertIsNone(self._request(path)[1]["close_result"])
+
+    def test_password_recovery_via_verified_mail_only(self) -> None:
+        email = "top5@example.com"
+        def post(path, **body):
+            return self._request("/api/auth/password-reset"+path,method="POST",payload=body)
+        with patch("trade_review_agent.auth_system._send_email_message") as send, patch("trade_review_agent.auth_system.secrets.randbelow",return_value=123456):
+            generic = post("/code", email="unknown@example.com")
+            send.assert_not_called()
+            self.assertEqual(post("/code", email=email), generic)
+            self.assertEqual(post("/code", email=email), generic)
+            send.assert_called_once()
+            for _ in range(5):
+                self.assertEqual(post("", email=email,email_code="111111",password="another1")[0],400)
+            self.assertEqual(post("", email=email,email_code="123456",password="another1")[0],400)
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                conn.execute("UPDATE password_reset_challenges SET created_at='2000-01-01'")
+            post("/code", email=email)
+            reset = dict(email=email,email_code="123456",password="updated-test-password")
+            self.assertEqual(post("", **reset)[0],200)
+            self.assertEqual(post("", **reset)[0],400)
+            self.assertEqual(self._request("/api/auth/me")[0],401)
+            self.assertEqual(self._request("/api/auth/password-login",method="POST",payload={"account":email,"password":reset["password"]})[0],200)
+            for clause in ("email_verified=0","email_verified=1,role='admin'","role='user',status='disabled'"):
+                with closing(sqlite3.connect(self.db_path)) as conn, conn:
+                    conn.execute("UPDATE users SET "+clause+" WHERE id=?",(self.user_id,))
+                self.assertEqual(post("/code", email=email),generic)
+            self.assertEqual(send.call_count,2)
+
     def test_invalid_date_is_rejected(self) -> None:
         status, _ = self._request("/api/auction-strength?date=2026%2F07%2F15")
         self.assertEqual(status, 400)

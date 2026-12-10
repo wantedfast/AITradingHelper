@@ -1,4 +1,40 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+
+test("feedback 27: recover by email without entering registration", async ({page}) => {
+  await page.route("**/api/auth/password-reset/code",route=>json(route,{ok:true,resend_after:60}));
+  let submitted;
+  await page.route("**/api/auth/password-reset",route=>{ submitted=route.request().postDataJSON(); return json(route,{ok:true}); });
+  await page.goto("/auth");
+  await page.getByRole("button",{name:"忘记密码？"}).click();
+  await page.getByPlaceholder("name@example.com").fill("member@example.test");
+  await page.getByRole("button",{name:"获取验证码"}).click();
+  await expect(page.getByText(/如果这是已验证的账号邮箱/)).toBeVisible();
+  await page.getByPlaceholder("6 位验证码").fill("123456");
+  await page.getByPlaceholder("设置新密码（至少 8 位）").fill("new-password");
+  await page.getByRole("button",{name:"重置密码",exact:true}).click();
+  await expect(page.getByText("密码已重置，请用新密码登录。")).toBeVisible();
+  expect(submitted).toEqual({email:"member@example.test",email_code:"123456",password:"new-password"});
+});
+
+test("feedback 26: mobile overview, dated CSV and same-day close",async ({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  await installStableApiFixtures(page);
+  const day="2026-12-03";
+  const stocks=Array.from({length:5},(_,i)=>({code:"00000"+(i+1),name:"样本"+(i+1),rank:i+1,reason:"观察原因",theme:"样本题材",today_open_change:"1%"}));
+  const report={id:"sample",trade_date:day,summary:{},global_conclusion:{},top5_strong_stocks:stocks,top5_avoid_stocks:[]};
+  await page.route("**/api/auction-strength?**",r=>json(r,{reports:[report],latest:report,billing_status:"free_history",close_result:{trade_date:day,quote_time:day+" 15:12",top5_close_performance:stocks.map(s=>({...s,open_price:10,close_price:11,change_pct:10}))}}));
+  await page.goto("/auction-strength?date="+day);
+  const box=page.getByRole("region",{name:"五只强势股速览"});
+  await expect(box.getByRole("link")).toHaveCount(5);
+  await expect(box.getByText("+10.00%")).toHaveCount(5);
+  await page.getByRole("button",{name:"浅色版"}).click();
+  await page.reload(); await expect(page.locator(".auction-page")).toHaveAttribute("data-reading","light");
+  const event=page.waitForEvent("download");await box.getByRole("button",{name:"导出所选日期明细"}).click();
+  const file=await event;expect(file.suggestedFilename()).toBe("每日TOP5-"+day+".csv");
+  const csv=await readFile((await file.path())!,"utf8");expect(csv.split("\r\n")).toHaveLength(6);expect(csv).toContain('"000005","样本5"');
+  await box.getByRole("link").last().click();await expect(page).toHaveURL(/#strong-000005$/);
+});
 
 const viewports = [
   { name: "360x800", width: 360, height: 800 },
